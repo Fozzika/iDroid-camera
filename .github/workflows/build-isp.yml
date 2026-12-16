@@ -1,0 +1,21 @@
+name: Build ISP driver
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply provider patch
+        run: git apply --whitespace=nowarn provider-fps60-startstream-livephoto.patch
+      - name: Build ISP.mediacapture (arm64e, upstream script)
+        run: ./scripts/build-camera.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ISP-driver
+          path: build/camera/ISP.mediacapture
