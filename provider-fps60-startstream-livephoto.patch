@@ -1,0 +1,133 @@
+--- a/guest/camera/provider.m
++++ b/guest/camera/provider.m
+@@ -90,6 +90,7 @@
+   bool pumping;
+   pthread_t pumpThread;
+   bool hasPumpThread;
++  bool outputsStale;
+ };
+ 
+ static uint64_t torch_now_ns(void) {
+@@ -314,7 +315,7 @@
+   (void)a;
+   *out = NULL;
+   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
+-  enum { minFrameRate = 15, maxFrameRate = 30 };
++  enum { minFrameRate = 15, maxFrameRate = 60 };
+   NSDictionary *empty = [NSDictionary dictionary];
+   NSDictionary *configuration =
+       @{@"Width" : @(state->width),
+@@ -330,6 +331,8 @@
+     @"VideoOutputsEnabled" : [NSDictionary dictionary],
+     @"MinimumFrameRate" : @(minFrameRate),
+     @"MaximumFrameRate" : @(maxFrameRate),
++    // Live Photo (QuickTake) commits against this list; without it the Camera app aborts.
++    @"availableLivePhotoVideoCodecTypes" : @[ @((uint32_t)0x68623634), @((uint32_t)0x68766331) ],
+ 
+     @"SupportedColorSpaces" : @[ @0 ],
+     @"FormatIndex" : @0,
+@@ -517,6 +520,30 @@
+          (uint64_t)size.width * size.height <= 4096 * 3072;
+ }
+ 
++// The outputs the daemon enabled on this stream, in its own order. An enabled
++// output without a handler or pool yet is skipped, not fatal: the daemon sets
++// those up around the start call, and one missing output must not kill the
++// stream for the rest. The caller holds state->lock.
++static NSArray *buildOutputsLocked(struct StreamState *state, BOOL *hasStillOut) {
++  NSDictionary *props = state->properties;
++  NSMutableArray *outputs = [NSMutableArray array];
++  BOOL hasStill = NO;
++  for (NSString *name in props[@"VideoOutputsEnabled"]) {
++    if (![props[@"VideoOutputsEnabled"][name] boolValue])
++      continue;
++    id block = props[@"VideoOutputHandlers"][name][@"PixelBufferHandler"];
++    id pool = props[@"VideoOutputConfigurations"][name][@"BufferPool"];
++    if (!block || block == [NSNull null] || !pool)
++      continue;
++    BOOL still = [name rangeOfString:@"Still"].location != NSNotFound;
++    hasStill |= still;
++    [outputs addObject:@{@"BufferPool" : pool, @"PixelBufferHandler" : block,
++                         @"StillImage" : @(still)}];
++  }
++  if (hasStillOut) *hasStillOut = hasStill;
++  return outputs;
++}
++
+ static void pump(CFTypeRef stream, int fd, uint64_t session, NSArray *outputs, CFStringRef port) {
+   struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);
+   uint8_t *buf = NULL;
+@@ -543,6 +570,15 @@
+       if (!read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;
+       pthread_mutex_lock(&state->lock);
+       active = (state->session == session && state->control != 0);
++      if (active && state->outputsStale) {
++        state->outputsStale = false;
++        BOOL freshStill = NO;
++        NSArray *fresh = buildOutputsLocked(state, &freshStill);
++        if (fresh.count) {
++          outputs = [fresh retain];
++          state->hasStillOutput = freshStill;
++        }
++      }
+       pthread_mutex_unlock(&state->lock);
+       if (!active) break;
+       @autoreleasepool {
+@@ -608,8 +644,13 @@
+   }
+   if (state->pumping && state->hasPumpThread &&
+       pthread_equal(pthread_self(), state->pumpThread)) {
++    // Re-entrant start from a frame handler on the pump thread (the graph is
++    // reconfiguring for record while frames flow): the stream is already up,
++    // so ask the pump to rebuild its output list from the latest properties
++    // on the next frame instead of failing the whole session.
++    state->outputsStale = true;
+     pthread_mutex_unlock(&state->lock);
+-    return -12780;
++    return 0;
+   }
+   while (state->pumping)
+     pthread_cond_wait(&state->done, &state->lock);
+@@ -617,23 +658,8 @@
+     pthread_mutex_unlock(&state->lock);
+     return 0;
+   }
+-  NSDictionary *props = state->properties;
+-  NSMutableArray *outputs = [NSMutableArray array];
+   BOOL hasStillOutput = NO;
+-  for (NSString *name in @[ @"PrimaryScaler", @"StillImage" ]) {
+-    if (![props[@"VideoOutputsEnabled"][name] boolValue])
+-      continue;
+-    id block = props[@"VideoOutputHandlers"][name][@"PixelBufferHandler"];
+-    id pool = props[@"VideoOutputConfigurations"][name][@"BufferPool"];
+-    if (!block || block == [NSNull null] || !pool) {
+-      pthread_mutex_unlock(&state->lock);
+-      return -12780;
+-    }
+-    BOOL still = [name isEqualToString:@"StillImage"];
+-    hasStillOutput |= still;
+-    [outputs addObject:@{@"BufferPool" : pool, @"PixelBufferHandler" : block,
+-                         @"StillImage" : @(still)}];
+-  }
++  NSArray *outputs = buildOutputsLocked(state, &hasStillOutput);
+   if (!outputs.count) {
+     pthread_mutex_unlock(&state->lock);
+     return -12780;
+@@ -726,10 +752,16 @@
+   if (CFEqual(k, CFSTR("SupportedPropertiesDictionary")))
+     *out = CFRetain((CFTypeRef) @{
+       @"StreamArray" : [NSDictionary dictionary],
+-      @"Clock" : [NSDictionary dictionary]
++      @"Clock" : [NSDictionary dictionary],
++      @"availableLivePhotoVideoCodecTypes" : [NSDictionary dictionary],
++      @"SensorOrientation" : [NSDictionary dictionary]
+     });
+   else if (CFEqual(k, CFSTR("Clock")))
+     *out = CFRetain(CMClockGetHostTimeClock());
++  else if (CFEqual(k, CFSTR("availableLivePhotoVideoCodecTypes")))
++    *out = CFRetain((CFTypeRef) @[ @((uint32_t)0x68623634), @((uint32_t)0x68766331) ]);
++  else if (CFEqual(k, CFSTR("SensorOrientation")))
++    *out = CFRetain((CFTypeRef) @90);
+   else if (CFEqual(k, CFSTR("StreamArray")))
+     *out = CFRetain(*(CFArrayRef *)CMBaseObjectGetDerivedStorage(o));
+   return *out ? 0 : -12784;
